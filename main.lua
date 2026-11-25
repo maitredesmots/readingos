@@ -3786,9 +3786,16 @@ function FooodView:entries(iw)
         local p = d.pantry or {}
         local meta_w = math.floor(iw * 0.34)
         local name_w = iw - meta_w - col_gap
-        --- A pantry row: what on the left; why and where right-aligned.
+        --- A pantry row: what (+ brand, then amount · date · otwarte N dni) on the
+        --- left; why and where right-aligned. `brand`/`info` are absent on an old server.
         local function item(r)
-            push({ cols(name_w, box(string.format("%s  %s", r.sym or "●", r.text or ""), f.row, name_w),
+            local title = string.format("%s  %s", r.sym or "●", r.text or "")
+            if type(r.brand) == "string" and r.brand ~= "" then title = title .. " · " .. r.brand end
+            local left = { box(title, f.row, name_w) }
+            if type(r.info) == "string" and r.info ~= "" then
+                left[#left + 1] = box(r.info, f.small, name_w, { soft = true })
+            end
+            push({ cols(name_w, VerticalGroup:new { align = "left", unpack(left) },
                     VerticalGroup:new { align = "right",
                         box(r.meta or "", f.small, meta_w, { right = true, bold = r.sym == "▲" }),
                         box(r.where or "", f.small, meta_w, { right = true, soft = true }) }),
@@ -6067,7 +6074,7 @@ end
 function View:pantryRow(x0, y, w, h, e)
     local pad, gap, bh = px(12), px(6), px(44)
     local btns = {}
-    local name, line2, mark
+    local name, line2, mark, brand
     local u = e.used
     if u then
         name = lowerKey(Kitchen.str(u.name))
@@ -6086,9 +6093,13 @@ function View:pantryRow(x0, y, w, h, e)
         end
     else
         name = lowerKey(Kitchen.str(e.name))
-        line2 = Kitchen.str(e.amount)
-        local meta = Kitchen.str(e.meta)
-        if meta ~= "" then line2 = line2 ~= "" and (line2 .. " · " .. meta) or meta end
+        brand = Kitchen.str(e.brand)
+        -- Q33: amount · meta · extra (the date when meta is about something else, otwarte N dni)
+        local parts = {}
+        for _i, s in ipairs { Kitchen.str(e.amount), Kitchen.str(e.meta), Kitchen.str(e.extra) } do
+            if s ~= "" then parts[#parts + 1] = s end
+        end
+        line2 = table.concat(parts, " · ")
         if Kitchen.minusOne(e) then
             btns[#btns + 1] = { label = "−1", min = px(46), t = { kind = "p_use", id = e.id, amount = 1, name = name } }
         end
@@ -6102,6 +6113,11 @@ function View:pantryRow(x0, y, w, h, e)
     local text_w = math.max(px(40), w - 2 * pad - bw)
     local nw = ktext(name, 14, not u, text_w)
     if u and not u.partial then nw = Kitchen.strike(nw) end
+    -- Q37: the brand shares line 1 (regular weight) so the row keeps its two lines
+    local room = text_w - nw:getSize().w
+    if brand and brand ~= "" and room > px(30) then
+        nw = HorizontalGroup:new { align = "center", nw, ktext(" · " .. brand, 14, false, room) }
+    end
     local text = VerticalGroup:new { align = "left", nw }
     if line2 ~= "" then
         local mw = mark and px(14) + px(4) or 0
