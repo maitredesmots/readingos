@@ -5379,11 +5379,49 @@ function Kitchen.cookState(cook)
 end
 
 --- A line through a widget: "already in the pot".
-function Kitchen.strike(widget)
+function Kitchen.strike(widget, lines)
     local s = widget:getSize()
-    local line = hline(s.w, 2)
-    line.overlap_offset = { 0, math.floor(s.h / 2) }
-    return OverlapGroup:new { dimen = Geom:new { w = s.w, h = s.h }, widget, line }
+    lines = math.max(1, lines or 1)
+    local g = OverlapGroup:new { dimen = Geom:new { w = s.w, h = s.h }, widget }
+    for k = 1, lines do -- one rule through the middle of each wrapped line
+        local line = hline(s.w, 2)
+        line.overlap_offset = { 0, math.floor((k - 0.5) * s.h / lines) }
+        g[#g + 1] = line
+    end
+    return g
+end
+
+--- `s` in at most `max_h`: one line at sizes[1] when it fits, else wrapped at
+--- each size in turn (2.21, Q71: wrap before "…"). Only when even the last size
+--- runs over is the text cut, and then `cut` = true so a tap can show it whole.
+--- @return widget, cut, lines
+function Kitchen.fitText(s, sizes, bold, w, max_h)
+    local TextBoxWidget = require("ui/widget/textboxwidget")
+    s = tostring(s or "")
+    local one = ktext(s, sizes[1], bold)
+    if one:getSize().w <= w and one:getSize().h <= max_h then return one, false, 1 end
+    local box
+    for _i, n in ipairs(sizes) do
+        if box and box.free then pcall(function() box:free() end) end
+        box = TextBoxWidget:new { text = s, face = kface(n), bold = bold or nil, width = w, alignment = "left" }
+        local h = box:getSize().h
+        if h <= max_h then
+            return box, false, math.max(1, math.floor(h / ktext("x", n, bold):getSize().h + 0.5))
+        end
+    end
+    if box and box.free then pcall(function() box:free() end) end
+    local n = sizes[#sizes]
+    local lines = math.max(1, math.floor(max_h / ktext("x", n, bold):getSize().h))
+    return TextBoxWidget:new { text = s, face = kface(n), bold = bold or nil, width = w, alignment = "left",
+        height = max_h, height_overflow_show_ellipsis = true }, true, lines
+end
+
+--- "Żurek" and "zurek" are the same word to a search typed on the Kindle.
+local FOLD = { ["ą"] = "a", ["ć"] = "c", ["ę"] = "e", ["ł"] = "l", ["ń"] = "n", ["ó"] = "o", ["ś"] = "s", ["ź"] = "z",
+    ["ż"] = "z", ["Ą"] = "a", ["Ć"] = "c", ["Ę"] = "e", ["Ł"] = "l", ["Ń"] = "n", ["Ó"] = "o", ["Ś"] = "s", ["Ź"] = "z",
+    ["Ż"] = "z" }
+function Kitchen.fold(s)
+    return (lowerKey(tostring(s or "")):gsub("[\195\196\197][\128-\191]", FOLD))
 end
 
 --- "TERAZ · Zmywarka — rozładować   +3 ›": the first thing waiting, one tap
@@ -5415,12 +5453,14 @@ function View:cookHeader(x0, y0, w, c)
     local meta = tostring(c.meta or "")
     if notes then meta = meta .. (meta ~= "" and " · " or "") .. _("uwagi ›") end
     local meta_w = ktext(meta, 14, true):getSize().w
-    local title = ktext(c.title, 22, true, math.max(px(160), left_w - meta_w - px(12)))
+    -- a long title wraps to two smaller lines (Q71); cut only past that, and then a tap shows it whole
+    local title, cut = Kitchen.fitText(c.title, { 22, 18, 16 }, true, math.max(px(160), left_w - meta_w - px(12)), h - px(4))
     local left = HorizontalGroup:new { align = "center", title, HorizontalSpan:new { width = px(12) },
         ktext(meta, 14, true, math.max(1, left_w - title:getSize().w - px(12))) }
     local refresh = Kitchen.refreshBtn()
     local bx = x0 + pad + left_w + px(5)
-    self:claim(x0, y0, bx, y0 + h, { kind = notes and "notes" or "none" })
+    self:claim(x0, y0, bx, y0 + h, notes and { kind = "notes" }
+        or (cut and { kind = "full_text", text = tostring(c.title or "") } or { kind = "none" }))
     self:claim(bx, y0, x0 + w, y0 + h, { kind = "refresh" })
     return VerticalGroup:new { align = "left",
         HorizontalGroup:new { align = "center", cell(pad + left_w + px(10), h, left, pad), refresh },
@@ -5445,17 +5485,29 @@ function View:ingRow(ing, w, h, in_pot)
         mark = checkbox(24)
     end
     local bold = not in_pot
-    local right = ing.have and tostring(ing.amount or "") or _("brak")
     local room = w - 2 * pad - mark_w - 2 * gap
-    local amount = ktext(right, 14, bold, math.floor(room * 0.45))
+    local amount_txt = Kitchen.str(ing.amount)
+    local amount
+    if ing.have then
+        amount = ktext(amount_txt, 14, bold, math.floor(room * 0.45))
+    elseif amount_txt ~= "" then -- Q71: how much is missing, "brak" small under it
+        amount = VerticalGroup:new { align = "right", ktext(amount_txt, 14, true, math.floor(room * 0.45)),
+            ktext(_("brak"), 12, false, math.floor(room * 0.45)) }
+    else
+        amount = ktext(_("brak"), 14, true, math.floor(room * 0.45))
+    end
     local name_w = room - amount:getSize().w
-    -- a row with a note ("zamiast: szalotka") carries two lines in the same
-    -- 48 px: the name steps down so both stay whole
-    local name = ktext(lowerKey(tostring(ing.name or "")), ing.note and 14 or 18, bold, name_w)
-    if in_pot then name = Kitchen.strike(name) end
+    -- the name wraps to two smaller lines before anything is cut (Q71); a row
+    -- with a note ("zamiast: szalotka") gives the note its line first
+    local note = ing.note and ktext(ing.note, 12, false, name_w) or nil
+    local name_h = h - px(1) - (note and note:getSize().h or 0)
+    local name, cut, lines = Kitchen.fitText(lowerKey(tostring(ing.name or "")),
+        note and { 14 } or { 18, 16, 14 }, bold, name_w, name_h)
+    if note and ktext(ing.note, 12, false):getSize().w > name_w then cut = true end -- the note's end is cut: tap shows it
+    if in_pot then name = Kitchen.strike(name, lines) end
     local text = name
-    if ing.note then
-        text = VerticalGroup:new { align = "left", name, ktext(ing.note, 12, false, name_w) }
+    if note then
+        text = VerticalGroup:new { align = "left", name, note }
     end
     return VerticalGroup:new { align = "left",
         cell(w, h - px(1), HorizontalGroup:new { align = "center",
@@ -5464,7 +5516,17 @@ function View:ingRow(ing, w, h, in_pot)
             amount,
         }, pad),
         hline(w),
-    }
+    }, cut
+end
+
+--- Everything an ingredient row knows, for the tap that shows it whole.
+function Kitchen.ingFull(ing)
+    local lines = { Kitchen.str(ing.name) }
+    local amount = Kitchen.str(ing.amount)
+    if amount ~= "" then lines[#lines + 1] = amount end
+    if ing.note then lines[#lines + 1] = Kitchen.str(ing.note) end
+    if not ing.have then lines[#lines + 1] = _("brak w spiżarni") end
+    return table.concat(lines, "\n")
 end
 
 --- SKŁADNIKI 1–6 Z 10 · BRAK 1, six to a page, ‹ 1 z 2 › under them.
@@ -5487,8 +5549,15 @@ function View:cookIngredients(x0, y0, w, h, c, st)
     local y, used = y0 + bh, bh
     for i = first, last do
         local ing = ings[i]
-        table.insert(g, self:ingRow(ing, w, row_h, st.pot[ing.name]))
-        if ing.have then self:claim(x0, y, x0 + w, y + row_h, { kind = "pot", name = ing.name }) end
+        local row, cut = self:ingRow(ing, w, row_h, st.pot[ing.name])
+        table.insert(g, row)
+        -- Q77: a row you have stays one tap into the pot (+ the full text when it was cut);
+        -- a missing row shows its full text
+        if ing.have then
+            self:claim(x0, y, x0 + w, y + row_h, { kind = "pot", name = ing.name, full = cut and Kitchen.ingFull(ing) or nil })
+        else
+            self:claim(x0, y, x0 + w, y + row_h, { kind = "full_text", text = Kitchen.ingFull(ing) })
+        end
         y, used = y + row_h, used + row_h
     end
     if n == 0 then
@@ -5660,7 +5729,8 @@ function View:cookStep(x0, y0, w, h, c, st)
         table.insert(col, hline(iw, 3))
         for k = 1, keep do
             if k > 1 then table.insert(col, hline(iw)) end
-            local amount = ktext(lines[k].have and (lines[k].amount or "") or _("brak"), 18, true, math.floor(iw * 0.4))
+            local a = Kitchen.str(lines[k].amount)
+            local amount = ktext(lines[k].have and a or ((a ~= "" and (a .. " · ") or "") .. _("brak")), 18, true, math.floor(iw * 0.4))
             local name_w = iw - amount:getSize().w - px(10)
             table.insert(col, HorizontalGroup:new { align = "center",
                 cell(name_w + px(10), lh, ktext(lowerKey(tostring(lines[k].name or "")), 18, false, name_w), 0),
@@ -5732,6 +5802,10 @@ function View:cookTap(t)
     local st = Kitchen.cook_state
     if t.kind == "pot" and st then
         st.pot[t.name] = (not st.pot[t.name]) or nil
+        if t.full then UIManager:show(InfoMessage:new { text = t.full, timeout = 3 }) end
+    elseif t.kind == "full_text" then
+        UIManager:show(InfoMessage:new { text = t.text })
+        return true
     elseif t.kind == "ing_page" and st then
         st.ing_page = t.to
     elseif t.kind == "step" and st then
@@ -5959,6 +6033,19 @@ end
 
 --- DZIAŁ ▾ · KATEGORIA ▾ · SZUKAJ, then a chip with ✕ per active filter.
 function View:pantrySearchRow(x0, y0, w)
+    local chips = {
+        { _("DZIAŁ ▾"), self.ploc ~= nil, { kind = "ps_pick", which = "loc" } },
+        { _("KATEGORIA ▾"), self.pcat ~= nil, { kind = "ps_pick", which = "cat" } },
+        { _("SZUKAJ"), self.pq ~= nil, { kind = "ps_q" } },
+    }
+    if self.ploc then chips[#chips + 1] = { self:pantryLocName() .. " ✕", false, { kind = "ps_clear", which = "loc" } } end
+    if self.pcat then chips[#chips + 1] = { tostring(self.pcat) .. " ✕", false, { kind = "ps_clear", which = "cat" } } end
+    if self.pq then chips[#chips + 1] = { "„" .. self.pq .. "” ✕", false, { kind = "ps_clear", which = "q" } } end
+    return self:chipRow(x0, y0, w, chips, self.psearch_note)
+end
+
+--- A row of { label, on, target } chips, then an optional note in what is left.
+function View:chipRow(x0, y0, w, chips, note)
     local pad, gap, ch = px(14), px(6), px(44)
     local h = ch + px(8)
     local row = HorizontalGroup:new { align = "center" }
@@ -5977,15 +6064,10 @@ function View:pantrySearchRow(x0, y0, w)
         x = x + g + cw
         return true
     end
-    put(_("DZIAŁ ▾"), self.ploc ~= nil, { kind = "ps_pick", which = "loc" })
-    put(_("KATEGORIA ▾"), self.pcat ~= nil, { kind = "ps_pick", which = "cat" })
-    put(_("SZUKAJ"), self.pq ~= nil, { kind = "ps_q" })
-    if self.ploc then put(self:pantryLocName() .. " ✕", false, { kind = "ps_clear", which = "loc" }) end
-    if self.pcat then put(tostring(self.pcat) .. " ✕", false, { kind = "ps_clear", which = "cat" }) end
-    if self.pq then put("„" .. self.pq .. "” ✕", false, { kind = "ps_clear", which = "q" }) end
-    if self.psearch_note then
+    for _i, c in ipairs(chips) do put(c[1], c[2], c[3]) end
+    if note then
         table.insert(row, HorizontalSpan:new { width = px(12) })
-        table.insert(row, ktext(self.psearch_note, 12, false, math.max(1, x0 + w - pad - x - px(12))))
+        table.insert(row, ktext(note, 12, false, math.max(1, x0 + w - pad - x - px(12))))
     end
     return VerticalGroup:new { align = "left", cell(w, ch, row, pad), VerticalSpan:new { width = px(8) } }, h
 end
@@ -6913,13 +6995,47 @@ function View:recipeList()
     return type(d.recipes) == "table" and d.recipes or nil
 end
 
+--- The list as SZUKAJ narrows it: case and Polish letters ignored, on the
+--- Kindle itself (the whole list is already here, so it works offline).
+function View:recipeMatches(list)
+    if not self.rq or not list then return list end
+    local q, out = Kitchen.fold(self.rq), {}
+    for _i, r in ipairs(list) do
+        if Kitchen.fold(r.title):find(q, 1, true) then out[#out + 1] = r end
+    end
+    return out
+end
+
+function View:recipeAsk()
+    local InputDialog = require("ui/widget/inputdialog")
+    local dialog
+    dialog = InputDialog:new {
+        title = _("Szukaj przepisu"),
+        input = self.rq or "",
+        buttons = { {
+            { text = _("Anuluj"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("SZUKAJ"), is_enter_default = true, callback = function()
+                local q = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                UIManager:close(dialog)
+                self.rq, self.recipe_page = q ~= "" and q or nil, 1
+                track("kuchnia", "recipe_search")
+                self:redraw()
+            end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 function View:buildRecipes(x0, w, H)
     local strip, sh = self:nowStrip(x0, 0, w)
-    local list = self:recipeList()
+    local all = self:recipeList()
+    local list = self:recipeMatches(all)
     local h, pad, gap, bw = px(54), px(14), px(8), px(46)
     local left_w = w - pad - 2 * bw - gap - pad
     local count = list and #list or 0
-    local title = ktext(_("Przepisy") .. (list and (" · " .. count) or ""), 22, true, left_w - pad)
+    local of = (self.rq and all) and (" z " .. #all) or ""
+    local title = ktext(_("Przepisy") .. (list and (" · " .. count .. of) or ""), 22, true, left_w - pad)
     local status = ktext(Kitchen.status(self), 14, false, math.max(1, left_w - pad - title:getSize().w - px(12)))
     local bx = x0 + left_w
     self:claim(x0, sh, bx + bw + math.floor(gap / 2), sh + h, { kind = "settings" })
@@ -6929,11 +7045,20 @@ function View:buildRecipes(x0, w, H)
         Kitchen.settingsBtn(), HorizontalSpan:new { width = gap }, Kitchen.refreshBtn() }
     local top = sh + h + px(3)
     local foot_h = px(58) -- holds the 44 px ‹ › buttons at every A± step, as Spiżarnia's footer
-    local ch = H - top - foot_h
-    if not list or #list == 0 then
-        local note = list and _("Brak przepisów w Foood.") or _("Zaktualizuj serwer Hooome, żeby zobaczyć przepisy.")
+    if not all or #all == 0 then
+        local note = all and _("Brak przepisów w Foood.") or _("Zaktualizuj serwer Hooome, żeby zobaczyć przepisy.")
         return VerticalGroup:new { align = "left", strip, header, hline(w, 3),
             cell(w, H - top, ktext(note, 18, true, w - 2 * pad), 0, true) }
+    end
+    -- SZUKAJ, then „żurek” ✕ — the row Spiżarnia has (Q78)
+    local chips = { { _("SZUKAJ"), self.rq ~= nil, { kind = "r_q" } } }
+    if self.rq then chips[2] = { "„" .. self.rq .. "” ✕", false, { kind = "r_clear" } } end
+    local search, srh = self:chipRow(x0, top, w, chips)
+    top = top + srh
+    local ch = H - top - foot_h
+    if #list == 0 then
+        return VerticalGroup:new { align = "left", strip, header, hline(w, 3), search,
+            cell(w, H - top, ktext(string.format(_("Nic nie pasuje do „%s”."), self.rq), 18, true, w - 2 * pad), 0, true) }
     end
     local row_h = math.max(zpx(56), MIN_TAP + px(2))
     local per = math.max(1, math.floor(ch / row_h))
@@ -6972,7 +7097,7 @@ function View:buildRecipes(x0, w, H)
         self:claim(mid, fy, x0 + w, fy + foot_h, { kind = "r_page", to = page % pages + 1 })
     end
     -- not unpack(head): mid-list it keeps ONE value, and the header + rule vanished while the claims still counted them (2.19.0 live: › dead)
-    return VerticalGroup:new { align = "left", strip, header, hline(w, 3), rows,
+    return VerticalGroup:new { align = "left", strip, header, hline(w, 3), search, rows,
         VerticalSpan:new { width = ch - used }, cell(w, foot_h, frow, pad) }
 end
 
@@ -7007,6 +7132,11 @@ function View:recipesTap(t)
     local k = t.kind
     if k == "r_page" then
         self.recipe_page = t.to
+    elseif k == "r_q" then
+        self:recipeAsk()
+        return true
+    elseif k == "r_clear" then
+        self.rq, self.recipe_page = nil, 1
     elseif k == "recipe" then
         return self:openRecipe(t.id)
     elseif k == "r_back" then
